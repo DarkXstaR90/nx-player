@@ -15,6 +15,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -93,9 +94,11 @@ class PlayerViewModel @Inject constructor(
 
     private var positionTickerJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var loadJob: Job? = null
     private var lastSavedSpeed: Float = 1.0f
     private var lastAudioTrackId: String? = null
     private var lastSubtitleTrackId: String? = null
+    private var appliedSavedTracksForCurrent = false
     private var isInitialized = false
 
     init {
@@ -151,17 +154,31 @@ class PlayerViewModel @Inject constructor(
         startPositionTicker()
     }
 
+    fun openExternalUri(uri: Uri) {
+        queue.setSingleExternal(uri, queryDisplayName(uri) ?: "Video")
+        queue.current?.let { loadEntry(it) }
+    }
+
+    fun retryPlayback() {
+        val entry = queue.current ?: return
+        loadEntry(entry)
+    }
+
     private fun loadEntry(entry: QueueEntry) {
-        viewModelScope.launch {
-            val prefs = preferencesRepository.preferences.first()
-            val saved = repository.getPlaybackState(entry.mediaId, entry.uri.toString())
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
+            val prefs = runCatching { preferencesRepository.preferences.first() }
+                .getOrDefault(UserPreferences())
+            val saved = runCatching { repository.getPlaybackState(entry.mediaId, entry.uri.toString()) }
+                .getOrNull()
             val resumeMs = if (saved != null && saved.positionMs > 5_000L && saved.progressFraction < 0.95f) {
                 saved.positionMs
             } else 0L
-            val startSpeed = saved?.speed ?: 1.0f
+            val startSpeed = (saved?.speed ?: 1.0f).coerceIn(0.25f, 3.0f)
             lastSavedSpeed = startSpeed
             lastAudioTrackId = saved?.audioTrackId
             lastSubtitleTrackId = saved?.subtitleTrackId
+            appliedSavedTracksForCurrent = false
 
             _uiState.update {
                 it.copy(
@@ -181,18 +198,29 @@ class PlayerViewModel @Inject constructor(
                     activeExternalCueText = null,
                     repeatAMs = null,
                     repeatBMs = null,
+                    videoWidth = entry.width,
+                    videoHeight = entry.height,
                     preferences = prefs
                 )
             }
 
             player?.let { exo ->
-                exo.setMediaItem(MediaItem.fromUri(entry.uri))
-                exo.playbackParameters = PlaybackParameters(startSpeed, 1.0f)
-                if (resumeMs > 0L) {
-                    exo.seekTo(resumeMs)
+                runCatching {
+                    exo.setMediaItem(MediaItem.fromUri(entry.uri))
+                    exo.playbackParameters = PlaybackParameters(startSpeed, 1.0f)
+                    if (resumeMs > 0L) {
+                        exo.seekTo(resumeMs)
+                    }
+                    exo.prepare()
+                    exo.playWhenReady = true
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            errorMessage = "Unable to open this video: ${err.localizedMessage ?: "Unknown error"}",
+                            isPlaying = false
+                        )
+                    }
                 }
-                exo.prepare()
-                exo.playWhenReady = true
             }
         }
     }
@@ -201,6 +229,14 @@ class PlayerViewModel @Inject constructor(
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (!isPlaying) saveCurrentPosition()
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                _uiState.update {
+                    it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height)
+                }
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -225,6 +261,10 @@ class PlayerViewModel @Inject constructor(
 
         override fun onTracksChanged(tracks: Tracks) {
             extractTracks(tracks)
+            if (!appliedSavedTracksForCurrent && tracks.groups.isNotEmpty()) {
+                appliedSavedTracksForCurrent = true
+                restoreSavedTrackPreferences()
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -242,7 +282,19 @@ class PlayerViewModel @Inject constructor(
                 else ->
                     "Unable to play this video: ${error.localizedMessage ?: error.errorCodeName}"
             }
-            _uiState.update { it.copy(errorMessage = friendly, isPlaying = false) }
+            _uiState.update { it.copy(errorMessage = friendly, isPlaying = false, isBuffering = false) }
+        }
+    }
+
+    private fun restoreSavedTrackPreferences() {
+        val state = _uiState.value
+        val savedAudio = lastAudioTrackId
+        if (savedAudio != null) {
+            state.audioTracks.firstOrNull { it.id == savedAudio }?.let { selectAudioTrack(it) }
+        }
+        val savedSub = lastSubtitleTrackId
+        if (savedSub != null) {
+            state.subtitleTracks.firstOrNull { it.id == savedSub }?.let { selectSubtitleTrack(it) }
         }
     }
 
@@ -295,14 +347,28 @@ class PlayerViewModel @Inject constructor(
         val builder = exo.trackSelectionParameters.buildUpon()
         if (option == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-            _uiState.update { it.copy(externalSubCues = emptyList(), activeExternalCueText = null) }
+            _uiState.update {
+                it.copy(
+                    externalSubCues = emptyList(),
+                    externalSubUri = null,
+                    externalSubName = null,
+                    activeExternalCueText = null
+                )
+            }
             lastSubtitleTrackId = null
         } else {
             val group = exo.currentTracks.groups.getOrNull(option.groupIndex) ?: return
             builder
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
-            _uiState.update { it.copy(externalSubCues = emptyList(), activeExternalCueText = null) }
+            _uiState.update {
+                it.copy(
+                    externalSubCues = emptyList(),
+                    externalSubUri = null,
+                    externalSubName = null,
+                    activeExternalCueText = null
+                )
+            }
             lastSubtitleTrackId = option.id
         }
         exo.trackSelectionParameters = builder.build()
@@ -325,7 +391,6 @@ class PlayerViewModel @Inject constructor(
             val ext = name.substringAfterLast('.', "srt")
             val cues = SubtitleParser.parse(text, ext)
 
-            // Disable built-in text track when external subtitle is active
             player?.let { exo ->
                 exo.trackSelectionParameters = exo.trackSelectionParameters
                     .buildUpon()
@@ -350,13 +415,15 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun updateSubtitleStyle(style: SubtitleStyle) {
+        val stateBefore = _uiState.value
+        val previousCharset = stateBefore.preferences.subtitleStyle.charsetName
+        val bytes = stateBefore.externalSubBytes
+
         viewModelScope.launch {
             preferencesRepository.updateSubtitleStyle(style)
-            val state = _uiState.value
-            val bytes = state.externalSubBytes
-            if (bytes != null && style.charsetName != state.preferences.subtitleStyle.charsetName) {
+            if (bytes != null && style.charsetName != previousCharset) {
                 val decoded = SubtitleParser.decodeBytes(bytes, style.charsetName)
-                val ext = state.externalSubName?.substringAfterLast('.', "srt")
+                val ext = stateBefore.externalSubName?.substringAfterLast('.', "srt")
                 val cues = SubtitleParser.parse(decoded, ext)
                 _uiState.update {
                     it.copy(
@@ -492,18 +559,20 @@ class PlayerViewModel @Inject constructor(
         if (dur <= 0L) return
 
         viewModelScope.launch {
-            repository.savePlaybackState(
-                PlaybackStateRecord(
-                    mediaId = state.mediaId,
-                    uri = uri.toString(),
-                    positionMs = pos,
-                    durationMs = dur,
-                    audioTrackId = lastAudioTrackId,
-                    subtitleTrackId = lastSubtitleTrackId,
-                    speed = lastSavedSpeed,
-                    lastPlayedAt = System.currentTimeMillis()
+            runCatching {
+                repository.savePlaybackState(
+                    PlaybackStateRecord(
+                        mediaId = state.mediaId,
+                        uri = uri.toString(),
+                        positionMs = pos,
+                        durationMs = dur,
+                        audioTrackId = lastAudioTrackId,
+                        subtitleTrackId = lastSubtitleTrackId,
+                        speed = lastSavedSpeed,
+                        lastPlayedAt = System.currentTimeMillis()
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -519,7 +588,6 @@ class PlayerViewModel @Inject constructor(
                     val dur = exo.duration.coerceAtLeast(0L)
                     val state = _uiState.value
 
-                    // A-B repeat enforcement
                     val repA = state.repeatAMs
                     val repB = state.repeatBMs
                     if (repA != null && repB != null && pos >= repB) {
@@ -561,6 +629,7 @@ class PlayerViewModel @Inject constructor(
 
     override fun onCleared() {
         saveCurrentPosition()
+        loadJob?.cancel()
         positionTickerJob?.cancel()
         sleepTimerJob?.cancel()
         player?.removeListener(playerListener)

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.net.Uri
@@ -20,6 +21,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -28,16 +30,18 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.nxplayer.app.R
 import com.nxplayer.app.data.datastore.UserPreferencesRepository
-import com.nxplayer.app.domain.model.OrientationMode
 import com.nxplayer.app.domain.util.OrientationResolver
 import com.nxplayer.app.domain.util.ResolvedOrientation
 import com.nxplayer.app.ui.player.PlayerScreen
 import com.nxplayer.app.ui.theme.NxPlayerTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -53,6 +57,7 @@ class PlayerActivity : ComponentActivity() {
 
     private var previousOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var isInPipMode by mutableStateOf(false)
+    private var receiverRegistered = false
 
     private val externalSubtitlePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -77,22 +82,24 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // CRITICAL: Hilt injects @Inject fields inside super.onCreate().
+        // Never access playerQueue or preferencesRepository before this call!
         previousOrientation = requestedOrientation
-
-        val externalUri: Uri? = if (intent?.action == Intent.ACTION_VIEW) intent.data else null
-        val targetUri = externalUri ?: playerQueue.current?.uri
-
-        // Pre-resolve orientation BEFORE the first frame to avoid a visible flip
-        if (targetUri != null) {
-            val prefs = runBlocking { preferencesRepository.preferences.first() }
-            val (w, h, rot) = PlayerViewModel.readVideoDimensionsSync(this, targetUri)
-            applyResolvedOrientation(OrientationResolver.resolve(prefs.orientationMode, w, h, rot))
-        }
-
         super.onCreate(savedInstanceState)
+
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyDisplayCutoutAndImmersive()
+
+        val externalUri: Uri? = if (intent?.action == Intent.ACTION_VIEW) intent.data else null
+        val targetEntry = playerQueue.current
+        val targetUri = externalUri ?: targetEntry?.uri
+
+        // Fast orientation resolution using cached MediaStore dimensions first (no main-thread block),
+        // falling back to MediaMetadataRetriever off the main thread for external/unknown videos.
+        if (targetUri != null) {
+            resolveAndApplyOrientation(targetUri, targetEntry?.width ?: 0, targetEntry?.height ?: 0)
+        }
 
         viewModel.initializeIfNeeded(externalUri)
 
@@ -101,10 +108,18 @@ class PlayerActivity : ComponentActivity() {
             addAction(ACTION_PIP_REWIND)
             addAction(ACTION_PIP_FORWARD)
         }
-        ContextCompat.registerReceiver(this, pipReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        runCatching {
+            ContextCompat.registerReceiver(this, pipReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiverRegistered = true
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+            LaunchedEffect(uiState.isPlaying, uiState.videoWidth, uiState.videoHeight) {
+                updatePipParams()
+            }
+
             NxPlayerTheme(themeMode = uiState.preferences.themeMode) {
                 PlayerScreen(
                     viewModel = viewModel,
@@ -114,27 +129,56 @@ class PlayerActivity : ComponentActivity() {
                     onToggleOrientation = ::toggleManualOrientation,
                     onEnterPip = ::enterPipSafely,
                     onPickExternalSubtitle = {
-                        externalSubtitlePicker.launch(arrayOf("*/*"))
+                        runCatching { externalSubtitlePicker.launch(arrayOf("*/*")) }
                     }
                 )
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val externalUri: Uri? = if (intent.action == Intent.ACTION_VIEW) intent.data else null
+        if (externalUri != null) {
+            resolveAndApplyOrientation(externalUri, 0, 0)
+            viewModel.openExternalUri(externalUri)
+        }
+    }
+
+    private fun resolveAndApplyOrientation(uri: Uri, cachedWidth: Int, cachedHeight: Int) {
+        lifecycleScope.launch {
+            val prefs = runCatching { preferencesRepository.preferences.first() }.getOrNull()
+                ?: return@launch
+            val (w, h, rot) = if (cachedWidth > 0 && cachedHeight > 0) {
+                Triple(cachedWidth, cachedHeight, 0)
+            } else {
+                withContext(Dispatchers.IO) {
+                    PlayerViewModel.readVideoDimensionsSync(this@PlayerActivity, uri)
+                }
+            }
+            applyResolvedOrientation(OrientationResolver.resolve(prefs.orientationMode, w, h, rot))
+        }
+    }
+
     private fun applyResolvedOrientation(resolved: ResolvedOrientation) {
-        requestedOrientation = when (resolved) {
-            ResolvedOrientation.SENSOR_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            ResolvedOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            ResolvedOrientation.FOLLOW_DEVICE -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        runCatching {
+            requestedOrientation = when (resolved) {
+                ResolvedOrientation.SENSOR_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                ResolvedOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                ResolvedOrientation.FOLLOW_DEVICE -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
     }
 
     private fun toggleManualOrientation() {
         val currentIsLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        requestedOrientation = if (currentIsLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        runCatching {
+            requestedOrientation = if (currentIsLandscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
         }
     }
 
@@ -151,31 +195,45 @@ class PlayerActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    private fun isPipSupported(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
     private fun buildPipParams(): PictureInPictureParams? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-        val playing = viewModel.uiState.value.isPlaying
+        if (!isPipSupported()) return null
+        val state = viewModel.uiState.value
+        val playing = state.isPlaying
+        val ratio = if (state.videoWidth > 0 && state.videoHeight > 0) {
+            val aspect = state.videoWidth.toFloat() / state.videoHeight.toFloat()
+            val clamped = aspect.coerceIn(0.5f, 2.39f)
+            Rational((clamped * 1000).toInt(), 1000)
+        } else {
+            Rational(16, 9)
+        }
+
         val actions = listOf(
             createRemoteAction(
-                R.drawable.ic_nx_logo,
+                R.drawable.ic_pip_rewind,
                 "Rewind 10s",
                 ACTION_PIP_REWIND,
                 101
             ),
             createRemoteAction(
-                R.drawable.ic_nx_logo,
+                if (playing) R.drawable.ic_pip_pause else R.drawable.ic_pip_play,
                 if (playing) "Pause" else "Play",
                 ACTION_PIP_PLAY_PAUSE,
                 102
             ),
             createRemoteAction(
-                R.drawable.ic_nx_logo,
+                R.drawable.ic_pip_forward,
                 "Forward 10s",
                 ACTION_PIP_FORWARD,
                 103
             )
         )
         return PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(ratio)
             .setActions(actions)
             .build()
     }
@@ -192,13 +250,13 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun updatePipParams() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (isPipSupported()) {
             buildPipParams()?.let { runCatching { setPictureInPictureParams(it) } }
         }
     }
 
     private fun enterPipSafely() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (isPipSupported()) {
             buildPipParams()?.let { runCatching { enterPictureInPictureMode(it) } }
         }
     }
@@ -221,6 +279,13 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!isInPipMode) {
+            applyDisplayCutoutAndImmersive()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         viewModel.saveCurrentPosition()
@@ -230,8 +295,11 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        runCatching { unregisterReceiver(pipReceiver) }
-        requestedOrientation = previousOrientation
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(pipReceiver) }
+            receiverRegistered = false
+        }
+        runCatching { requestedOrientation = previousOrientation }
         super.onDestroy()
     }
 

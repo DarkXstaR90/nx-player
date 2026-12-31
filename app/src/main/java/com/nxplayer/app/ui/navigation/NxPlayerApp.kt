@@ -184,12 +184,18 @@ fun NxPlayerApp(
                             onFolderClick = { selectedFolder = it }
                         )
                     } else {
+                        androidx.activity.compose.BackHandler {
+                            selectedFolder = null
+                        }
+                        val folderVideos = remember(libraryUiState.videos, folder.id) {
+                            libraryUiState.videos.filter { it.folderId == folder.id }
+                        }
                         VideosScreen(
                             uiState = libraryUiState,
                             viewModel = libraryViewModel,
                             onVideoClick = openPlayer,
                             titleOverride = folder.name,
-                            videosOverride = libraryViewModel.videosForFolder(folder.id),
+                            videosOverride = folderVideos,
                             onBack = { selectedFolder = null }
                         )
                     }

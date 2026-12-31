@@ -2,20 +2,26 @@ package com.nxplayer.app.ui.player
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.media.AudioManager
-import android.view.WindowManager
+import android.os.BatteryManager
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.BrightnessMedium
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
@@ -44,12 +51,14 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.ZoomOutMap
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,6 +66,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -94,12 +104,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.nxplayer.app.domain.model.AspectMode
-import com.nxplayer.app.domain.model.SubtitleStyle
-import com.nxplayer.app.domain.model.TrackOption
 import com.nxplayer.app.domain.util.FormatUtils
 import com.nxplayer.app.player.PlayerUiState
 import com.nxplayer.app.player.PlayerViewModel
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
@@ -125,13 +136,27 @@ fun PlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var activePanel by remember { mutableStateOf<PlayerPanelType?>(null) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
+    var showRemainingTime by remember { mutableStateOf(false) }
 
-    // Pinch zoom & pan
+    // Live clock & battery status for landscape top bar
+    var clockText by remember { mutableStateOf(currentClockString()) }
+    var batteryPct by remember { mutableIntStateOf(readBatteryPercent(context)) }
+    LaunchedEffect(controlsVisible, isLandscape) {
+        if (controlsVisible && isLandscape) {
+            while (true) {
+                clockText = currentClockString()
+                batteryPct = readBatteryPercent(context)
+                delay(15_000L)
+            }
+        }
+    }
+
+    // Pinch zoom & smooth clamped pan
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
     // Gesture feedback overlays
-    var seekRippleSide by remember { mutableIntStateOf(0) } // -1 left, 1 right, 0 none
+    var seekRippleSide by remember { mutableIntStateOf(0) }
     var seekRippleAccumSec by remember { mutableIntStateOf(0) }
     var indicatorBrightness by remember { mutableStateOf<Float?>(null) }
     var indicatorVolume by remember { mutableStateOf<Float?>(null) }
@@ -141,6 +166,14 @@ fun PlayerScreen(
     var scrubPositionMs by remember { mutableFloatStateOf(0f) }
 
     val seekStepMs = uiState.preferences.seekStepSeconds * 1000L
+
+    // Intercept system back cleanly when panel is open or screen is locked
+    BackHandler(enabled = activePanel != null || uiState.isLocked) {
+        when {
+            activePanel != null -> activePanel = null
+            uiState.isLocked -> controlsVisible = true
+        }
+    }
 
     // Auto-hide controls after 3s while playing
     LaunchedEffect(controlsVisible, uiState.isPlaying, activePanel, isScrubbing, lastTapTrigger) {
@@ -159,18 +192,33 @@ fun PlayerScreen(
         }
     }
 
-    val videoContainerModifier = when (uiState.aspectMode) {
-        AspectMode.RATIO_16_9 -> Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-        AspectMode.RATIO_4_3 -> Modifier.fillMaxWidth().aspectRatio(4f / 3f)
-        else -> Modifier.fillMaxSize()
-    }
-
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .onSizeChanged { viewSize = it }
     ) {
+        val screenAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else 16f / 9f
+        val videoContainerModifier = when (uiState.aspectMode) {
+            AspectMode.RATIO_16_9 -> {
+                val target = 16f / 9f
+                if (screenAspect > target) {
+                    Modifier.fillMaxHeight().aspectRatio(target, matchHeightConstraintsFirst = true)
+                } else {
+                    Modifier.fillMaxWidth().aspectRatio(target)
+                }
+            }
+            AspectMode.RATIO_4_3 -> {
+                val target = 4f / 3f
+                if (screenAspect > target) {
+                    Modifier.fillMaxHeight().aspectRatio(target, matchHeightConstraintsFirst = true)
+                } else {
+                    Modifier.fillMaxWidth().aspectRatio(target)
+                }
+            }
+            else -> Modifier.fillMaxSize()
+        }
+
         // Video Surface
         Box(
             modifier = videoContainerModifier
@@ -205,7 +253,7 @@ fun PlayerScreen(
             )
         }
 
-        // Gesture layer (disabled while in PiP or when screen is locked)
+        // Gesture layer (disabled while in PiP)
         if (!isInPipMode) {
             Box(
                 modifier = Modifier
@@ -213,12 +261,8 @@ fun PlayerScreen(
                     .pointerInput(uiState.isLocked, uiState.preferences.gestureToggles, seekStepMs) {
                         detectTapGestures(
                             onTap = {
-                                if (uiState.isLocked) {
-                                    controlsVisible = !controlsVisible
-                                } else {
-                                    controlsVisible = !controlsVisible
-                                    lastTapTrigger++
-                                }
+                                controlsVisible = !controlsVisible
+                                if (!uiState.isLocked) lastTapTrigger++
                             },
                             onDoubleTap = { offset ->
                                 if (uiState.isLocked || !uiState.preferences.gestureToggles.doubleTapSeek) return@detectTapGestures
@@ -259,7 +303,6 @@ fun PlayerScreen(
                         if (uiState.isLocked) return@pointerInput
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            // Ignore gestures that begin inside screen-edge system gesture zones
                             val w = viewSize.width.toFloat().coerceAtLeast(1f)
                             val h = viewSize.height.toFloat().coerceAtLeast(1f)
                             if (down.position.x < edgeMarginPx || down.position.x > w - edgeMarginPx ||
@@ -268,7 +311,7 @@ fun PlayerScreen(
                                 return@awaitEachGesture
                             }
 
-                            var mode = 0 // 0=undecided, 1=horizontal seek, 2=brightness, 3=volume, 4=pinch
+                            var mode = 0 // 0=undecided, 1=seek, 2=brightness, 3=volume, 4=pinch/pan
                             var accumX = 0f
                             var accumY = 0f
                             val startPosMs = viewModel.uiState.value.positionMs
@@ -290,21 +333,42 @@ fun PlayerScreen(
                                     break
                                 }
 
-                                // Pinch zoom & pan
+                                // Pinch zoom & clamped pan
                                 if (pressedCount >= 2 && uiState.preferences.gestureToggles.pinchZoom) {
                                     mode = 4
                                     val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
                                     val newScale = (zoomScale * zoomChange).coerceIn(1f, 3f)
                                     zoomScale = newScale
                                     if (newScale <= 1.01f) {
                                         panOffset = Offset.Zero
+                                    } else {
+                                        val maxPanX = ((newScale - 1f) * w) / 2f
+                                        val maxPanY = ((newScale - 1f) * h) / 2f
+                                        panOffset = Offset(
+                                            x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                            y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                        )
                                     }
                                     event.changes.forEach { it.consume() }
                                     continue
                                 }
 
+                                // Allow single-finger pan while zoomed in
                                 val change = event.changes.first()
                                 val delta = change.position - change.previousPosition
+                                if (zoomScale > 1.05f && mode != 1 && mode != 2 && mode != 3) {
+                                    mode = 4
+                                    val maxPanX = ((zoomScale - 1f) * w) / 2f
+                                    val maxPanY = ((zoomScale - 1f) * h) / 2f
+                                    panOffset = Offset(
+                                        x = (panOffset.x + delta.x).coerceIn(-maxPanX, maxPanX),
+                                        y = (panOffset.y + delta.y).coerceIn(-maxPanY, maxPanY)
+                                    )
+                                    change.consume()
+                                    continue
+                                }
+
                                 accumX += delta.x
                                 accumY += delta.y
 
@@ -358,7 +422,7 @@ fun PlayerScreen(
         if (!cueText.isNullOrBlank()) {
             val subStyle = uiState.preferences.subtitleStyle
             val bottomPadding = ((subStyle.bottomOffsetPercent / 100f) *
-                (configuration.screenHeightDp)).dp
+                configuration.screenHeightDp).dp
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -369,7 +433,7 @@ fun PlayerScreen(
             ) {
                 Text(
                     text = cueText,
-                    color = Color(subStyle.textColorArgb.toInt()),
+                    color = Color(subStyle.textColorArgb),
                     fontSize = subStyle.fontSizeSp.sp,
                     textAlign = TextAlign.Center,
                     lineHeight = (subStyle.fontSizeSp * 1.3f).sp
@@ -383,6 +447,39 @@ fun PlayerScreen(
                 color = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.align(Alignment.Center)
             )
+        }
+
+        // Reset Zoom Pill when pinched in
+        if (zoomScale > 1.05f && !isInPipMode && !uiState.isLocked) {
+            Surface(
+                onClick = {
+                    zoomScale = 1f
+                    panOffset = Offset.Zero
+                },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp),
+                color = Color(0xCC0B0D12),
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.ZoomOutMap,
+                        contentDescription = "Reset zoom",
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.1f× · Reset", zoomScale),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
         }
 
         // 2x long-press indicator
@@ -534,7 +631,7 @@ fun PlayerScreen(
                             .displayCutoutPadding()
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        // TOP BAR: back, title, audio, subtitles, more
+                        // TOP BAR: back, title, clock/battery (landscape), audio, subtitles, more
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -552,6 +649,32 @@ fun PlayerScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (isLandscape) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Text(
+                                        text = clockText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color.White.copy(alpha = 0.85f)
+                                    )
+                                    if (batteryPct >= 0) {
+                                        Icon(
+                                            Icons.Rounded.BatteryStd,
+                                            contentDescription = "Battery",
+                                            tint = Color.White.copy(alpha = 0.85f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "$batteryPct%",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                }
+                            }
                             IconButton(onClick = { activePanel = PlayerPanelType.AUDIO }) {
                                 Icon(Icons.Rounded.Audiotrack, contentDescription = "Audio track", tint = Color.White)
                             }
@@ -684,10 +807,16 @@ fun PlayerScreen(
                                         )
                                     )
                                 }
+                                val rightTimeText = if (showRemainingTime && uiState.durationMs > 0L) {
+                                    "-${FormatUtils.formatDuration((uiState.durationMs - displayedPos).coerceAtLeast(0L))}"
+                                } else {
+                                    FormatUtils.formatDuration(uiState.durationMs)
+                                }
                                 Text(
-                                    text = FormatUtils.formatDuration(uiState.durationMs),
+                                    text = rightTimeText,
                                     color = Color.White,
-                                    style = MaterialTheme.typography.labelLarge
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.clickable { showRemainingTime = !showRemainingTime }
                                 )
                             }
 
@@ -745,11 +874,18 @@ fun PlayerScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
-                        Button(
-                            onClick = onBack,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-                        ) {
-                            Text("Go back")
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedButton(onClick = viewModel::retryPlayback) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry")
+                            }
+                            Button(
+                                onClick = onBack,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                            ) {
+                                Text("Go back")
+                            }
                         }
                     }
                 }
@@ -834,4 +970,16 @@ private fun VerticalGestureIndicator(
             )
         }
     }
+}
+
+private fun currentClockString(): String =
+    SimpleDateFormat("h:mm", Locale.getDefault()).format(Date())
+
+private fun readBatteryPercent(context: Context): Int {
+    return runCatching {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+        if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt() else -1
+    }.getOrDefault(-1)
 }
