@@ -8,10 +8,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.PlayCircle
-import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -29,27 +25,36 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.app.ActivityCompat
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.nxplayer.app.R
-import com.nxplayer.app.domain.model.AppThemeMode
-import com.nxplayer.app.ui.components.NxEmptyState
+import com.nxplayer.app.MainViewModel
+import com.nxplayer.app.domain.model.UserPreferences
+import com.nxplayer.app.domain.model.VideoFolder
+import com.nxplayer.app.domain.model.VideoItem
+import com.nxplayer.app.player.PlayerActivity
+import com.nxplayer.app.ui.folders.FoldersScreen
+import com.nxplayer.app.ui.library.LibraryViewModel
+import com.nxplayer.app.ui.library.VideosScreen
 import com.nxplayer.app.ui.permissions.MediaPermissionHelper
 import com.nxplayer.app.ui.permissions.MediaPermissionState
 import com.nxplayer.app.ui.permissions.PartialAccessBanner
 import com.nxplayer.app.ui.permissions.PermissionRequestScreen
+import com.nxplayer.app.ui.playlists.PlaylistsScreen
+import com.nxplayer.app.ui.playlists.PlaylistsViewModel
 import com.nxplayer.app.ui.settings.SettingsScreen
 
 @Composable
 fun NxPlayerApp(
-    themeMode: AppThemeMode,
-    onThemeChange: (AppThemeMode) -> Unit
+    mainViewModel: MainViewModel,
+    preferences: UserPreferences
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -65,7 +70,6 @@ fun NxPlayerApp(
         permissionState = MediaPermissionHelper.getPermissionState(context)
     }
 
-    // Re-check permissions when returning from system Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -100,18 +104,27 @@ fun NxPlayerApp(
         return
     }
 
+    val openPlayer: (VideoItem, List<VideoItem>) -> Unit = { video, queue ->
+        mainViewModel.prepareQueue(video, queue)
+        context.startActivity(PlayerActivity.createIntent(context))
+    }
+
+    val libraryViewModel: LibraryViewModel = hiltViewModel()
+    val libraryUiState by libraryViewModel.uiState.collectAsStateWithLifecycle()
+    val playlistsViewModel: PlaylistsViewModel = hiltViewModel()
+    var selectedFolder by remember { mutableStateOf<VideoFolder?>(null) }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface
-            ) {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 NxDestination.entries.forEach { dest ->
                     val selected = currentRoute == dest.route
                     val label = stringResource(dest.labelRes)
                     NavigationBarItem(
                         selected = selected,
                         onClick = {
+                            if (dest != NxDestination.FOLDERS) selectedFolder = null
                             navController.navigate(dest.route) {
                                 popUpTo(navController.graph.findStartDestination().id) {
                                     saveState = true
@@ -120,18 +133,8 @@ fun NxPlayerApp(
                                 restoreState = true
                             }
                         },
-                        icon = {
-                            Icon(
-                                imageVector = dest.icon,
-                                contentDescription = label
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        },
+                        icon = { Icon(imageVector = dest.icon, contentDescription = label) },
+                        label = { Text(text = label, style = MaterialTheme.typography.labelSmall) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.secondary,
                             selectedTextColor = MaterialTheme.colorScheme.secondary,
@@ -167,30 +170,47 @@ fun NxPlayerApp(
                 modifier = Modifier.weight(1f)
             ) {
                 composable(NxDestination.VIDEOS.route) {
-                    NxEmptyState(
-                        icon = Icons.Rounded.PlayCircle,
-                        title = stringResource(R.string.empty_videos_title),
-                        subtitle = stringResource(R.string.empty_videos_body)
+                    VideosScreen(
+                        uiState = libraryUiState,
+                        viewModel = libraryViewModel,
+                        onVideoClick = openPlayer
                     )
                 }
                 composable(NxDestination.FOLDERS.route) {
-                    NxEmptyState(
-                        icon = Icons.Rounded.Folder,
-                        title = stringResource(R.string.empty_folders_title),
-                        subtitle = stringResource(R.string.empty_folders_body)
-                    )
+                    val folder = selectedFolder
+                    if (folder == null) {
+                        FoldersScreen(
+                            folders = libraryUiState.folders,
+                            onFolderClick = { selectedFolder = it }
+                        )
+                    } else {
+                        VideosScreen(
+                            uiState = libraryUiState,
+                            viewModel = libraryViewModel,
+                            onVideoClick = openPlayer,
+                            titleOverride = folder.name,
+                            videosOverride = libraryViewModel.videosForFolder(folder.id),
+                            onBack = { selectedFolder = null }
+                        )
+                    }
                 }
                 composable(NxDestination.PLAYLISTS.route) {
-                    NxEmptyState(
-                        icon = Icons.Rounded.QueueMusic,
-                        title = stringResource(R.string.empty_playlists_title),
-                        subtitle = stringResource(R.string.empty_playlists_body)
+                    PlaylistsScreen(
+                        viewModel = playlistsViewModel,
+                        onPlayQueue = openPlayer
                     )
                 }
                 composable(NxDestination.SETTINGS.route) {
                     SettingsScreen(
-                        themeMode = themeMode,
-                        onThemeChange = onThemeChange
+                        preferences = preferences,
+                        onThemeChange = mainViewModel::setThemeMode,
+                        onOrientationChange = mainViewModel::setOrientationMode,
+                        onSeekStepChange = mainViewModel::setSeekStepSeconds,
+                        onAutoplayChange = mainViewModel::setAutoplayNext,
+                        onBackgroundPlayChange = mainViewModel::setBackgroundPlay,
+                        onGesturesChange = mainViewModel::updateGestures,
+                        onSubtitleStyleChange = mainViewModel::updateSubtitleStyle,
+                        onClearHistory = mainViewModel::clearHistory
                     )
                 }
             }

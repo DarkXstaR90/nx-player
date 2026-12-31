@@ -23,7 +23,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashScreen = installSplashScreen()
-        // Short fade exit, no artificial delay
         splashScreen.setOnExitAnimationListener { splashScreenView ->
             ObjectAnimator.ofFloat(splashScreenView.view, View.ALPHA, 1f, 0f).apply {
                 interpolator = DecelerateInterpolator()
@@ -37,11 +36,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            val themeMode by mainViewModel.themeMode.collectAsStateWithLifecycle()
-            NxPlayerTheme(themeMode = themeMode) {
+            val preferences by mainViewModel.preferences.collectAsStateWithLifecycle()
+            NxPlayerTheme(themeMode = preferences.themeMode) {
                 NxPlayerApp(
-                    themeMode = themeMode,
-                    onThemeChange = mainViewModel::setThemeMode
+                    mainViewModel = mainViewModel,
+                    preferences = preferences
                 )
             }
         }
